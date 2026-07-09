@@ -1,7 +1,6 @@
 # flickturn.koplugin
 
-Flick your Kobo to turn the page. This is, as far as I know, the first
-tilt/flick page-turn plugin for KOReader on the Kobo Libra Colour.
+Flick your Kobo to turn the page.
 
 ## How it works
 
