@@ -73,7 +73,3 @@ captures on that specific hardware and may need retuning elsewhere. If no
 matching accelerometer is found, the plugin disables itself gracefully — the
 menu entry stays visible but shows a "no supported accelerometer" note
 instead of crashing or silently doing nothing.
-
----
-
-Built pair-programming with Claude, tuned on real motion captures.
