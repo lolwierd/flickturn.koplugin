@@ -41,7 +41,12 @@ push-pull shove averages out, an actual tilt doesn't.
 
 While enabled, the plugin calls `UIManager:preventStandby()` so the poll loop
 doesn't get frozen by autostandby a few seconds after the last touch. This is
-a real battery cost and the tradeoff for the feature; the plugin also swallows
+a real battery cost and the tradeoff for the feature — unless you turn on
+**Battery saver**, which lets the device standby normally: the KX122's
+hardware tilt interrupt is armed as a wakeup source, so a firm flick wakes
+the device from standby and a post-wake grace window in the detector catches
+the gesture that woke it. The cost of battery saver is that gentle flicks
+performed while the device is already in standby are missed. The plugin also swallows
 KOReader's own gyro-rotation events for a short window right after a page
 turn fires, so an enthusiastic flick can't simultaneously flip the screen
 orientation.
@@ -60,6 +65,9 @@ orientation.
   handling.
 - **Cooldown** — minimum time between two flick-triggered page turns, so a
   single vigorous flick and its return swing can't double-fire.
+- **Battery saver** — allow deep standby between page turns (stock power
+  behavior). Saves battery; while the device is in standby only a firm flick
+  will wake it and turn the page.
 - **Invert flick direction** — swaps which way forward/back map to, for
   left-handed holds or personal preference.
 

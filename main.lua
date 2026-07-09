@@ -113,6 +113,7 @@ function FlickTurn:init()
     end
     G_reader_settings:makeTrue("flickturn_cooldown_migrated")
     self.invert = G_reader_settings:isTrue("flickturn_invert_direction")
+    self.battery_saver = G_reader_settings:isTrue("flickturn_battery_saver")
 
     self.poll_task = function()
         self:_poll()
@@ -155,9 +156,13 @@ function FlickTurn:_start()
     if not (self.enabled and self:_supported()) then return end
     self:_resetState()
     self:_wrapGyro()
-    if not self.standby_prevented then
+    if not self.battery_saver and not self.standby_prevented then
         -- Keep the poll loop alive between page turns; autostandby would
         -- otherwise freeze it within seconds of the last touch.
+        -- In battery saver mode we skip this: the device standbys normally,
+        -- the accelerometer's hardware tilt interrupt is a wakeup source, so
+        -- a firm flick wakes it and _poll catches the gesture via the
+        -- standby-gap grace window.
         UIManager:preventStandby()
         self.standby_prevented = true
     end
@@ -189,6 +194,8 @@ function FlickTurn:_resetState()
     self.stable_count = 0
     self.excursion = nil
     self.last_turn_time = 0
+    self.last_poll_time = nil
+    self.grace_until = nil
     self.last_rotation = Device.screen:getRotationMode()
 end
 
@@ -226,6 +233,21 @@ function FlickTurn:_poll()
 
     local roll, pitch, rot, ax, ay, az = self:_readOrientation()
     if not roll then return end
+
+    local now = UIManager:getElapsedTimeSinceBoot()
+    -- A big gap between polls means we just came back from standby (battery
+    -- saver mode): the firm flick that woke the device is still in flight.
+    -- Rebuild velocity state and open a grace window that waives the flick
+    -- velocity gate, so that gesture can still fire on its return.
+    if self.last_poll_time and time.to_number(now - self.last_poll_time) > 1 then
+        logger.dbg("FlickTurn: standby gap, opening grace window")
+        self.prev_roll = nil
+        self.vel_ring = {}
+        self.stable_count = 0
+        self.excursion = nil
+        self.grace_until = now + time.s(0.8)
+    end
+    self.last_poll_time = now
 
     -- Screen rotated: the reading frame changed, start over.
     if rot ~= self.last_rotation then
@@ -278,7 +300,6 @@ function FlickTurn:_poll()
     local dr = roll - self.rest_roll
     local dp = pitch - self.rest_pitch
     local mag = math.sqrt(dr * dr + dp * dp)
-    local now = UIManager:getElapsedTimeSinceBoot()
 
     if self.excursion then
         local exc = self.excursion
@@ -329,12 +350,14 @@ function FlickTurn:_poll()
     -- The return swing of a just-fired snap overshoots briefly; ignore it.
     if time.to_number(now - self.last_turn_time) < self.refractory_s then return end
 
-    -- Only a *fast* motion opens an excursion.
+    -- Only a *fast* motion opens an excursion — except right after a standby
+    -- wake, when the motion that woke us predates our velocity history.
+    local in_grace = self.grace_until and now < self.grace_until
     local peak_vel = 0
     for _, v in ipairs(self.vel_ring) do
         if v > peak_vel then peak_vel = v end
     end
-    if peak_vel < self.flick_dps then return end
+    if peak_vel < self.flick_dps and not in_grace then return end
 
     local flat = false
     if self.rest_vec then
@@ -463,6 +486,26 @@ function FlickTurn:addToMainMenu(menu_items)
                             touchmenu_instance:updateItems()
                         end,
                     })
+                end,
+            },
+            {
+                text = _("Battery saver"),
+                help_text = _("Let the device enter deep standby between page turns, like it does without this plugin. Saves battery, but while the device is in standby only a firm flick will wake it and turn the page — gentle flicks may be missed until you touch the screen or flick harder."),
+                checked_func = function() return self.battery_saver end,
+                enabled_func = function() return self:_supported() end,
+                callback = function()
+                    self.battery_saver = not self.battery_saver
+                    G_reader_settings:saveSetting("flickturn_battery_saver", self.battery_saver)
+                    -- Apply the standby policy live.
+                    if self.battery_saver then
+                        if self.standby_prevented then
+                            UIManager:allowStandby()
+                            self.standby_prevented = false
+                        end
+                    elseif self.enabled and not self.standby_prevented then
+                        UIManager:preventStandby()
+                        self.standby_prevented = true
+                    end
                 end,
             },
             {
