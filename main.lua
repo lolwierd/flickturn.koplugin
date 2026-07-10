@@ -7,10 +7,11 @@ snap-and-return of the device, detected in the 2D roll/pitch plane.
 
 A gesture is an *excursion*: the orientation leaves the resting posture fast
 (flick velocity), exceeds the trigger angle, and comes back — all within a
-short window. The direction of the deviation vector at its peak picks the
-page: snaps toward the lower-left half-plane go forward, snaps toward the
-right go back (Invert swaps them). Motions that don't return (screen
-rotations, posture changes) never fire.
+short window. The deviation direction picks the page: snaps toward the
+lower-left half-plane go forward, snaps toward the right go back (Invert swaps
+them). When the rest posture is flat, direction is latched at the initial
+threshold crossing so a curved reclined gesture cannot reverse at its peak.
+Motions that don't return (screen rotations, posture changes) never fire.
 
 The resting posture re-snaps whenever the device is briefly steady, so any
 reading position works and slow drift can never fire.
@@ -72,6 +73,10 @@ local FlickTurn = WidgetContainer:extend{
     name = "flickturn",
     is_doc_only = true,
 
+    -- Plugin-local capture default. The menu setting overrides this value.
+    -- Detailed logging grows crash.log quickly, so normal operation is quiet.
+    diagnostic_logging = false,
+
     poll_interval = 0.05,  -- s; 20 Hz
     flick_dps = 70,        -- °/s of orientation change that qualifies as a snap
     stable_dps = 30,       -- below this a sample counts as "steady"
@@ -85,6 +90,52 @@ local FlickTurn = WidgetContainer:extend{
     flat_thresh_deg = 15,  -- rest within this of pure z = lying on a surface
     flat_min_rot_deg = 17, -- when flat, require this much real rotation
 }
+
+function FlickTurn:_decision(message)
+    if self.diagnostic_logging then
+        logger.info(message)
+    else
+        logger.dbg(message)
+    end
+end
+
+function FlickTurn:_diagnosticSample(now, rot, ax, ay, az, roll, pitch, vel)
+    if not self.diagnostic_logging then return end
+
+    local peak_vel = 0
+    for _, v in ipairs(self.vel_ring) do
+        if v > peak_vel then peak_vel = v end
+    end
+
+    local rest = "none"
+    local dr, dp, mag = 0, 0, 0
+    local rest_z_angle, filtered_rotation = -1, -1
+    local flat = false
+    if self.rest_roll then
+        rest = string.format("%.1f,%.1f", self.rest_roll, self.rest_pitch)
+        dr, dp = roll - self.rest_roll, pitch - self.rest_pitch
+        mag = math.sqrt(dr * dr + dp * dp)
+    end
+    if self.rest_vec then
+        rest_z_angle = vecAngle(
+            self.rest_vec[1], self.rest_vec[2], self.rest_vec[3], 0, 0, 1)
+        filtered_rotation = vecAngle(
+            self.filt_vec[1], self.filt_vec[2], self.filt_vec[3],
+            self.rest_vec[1], self.rest_vec[2], self.rest_vec[3])
+        flat = rest_z_angle < self.flat_thresh_deg
+            or rest_z_angle > 180 - self.flat_thresh_deg
+    end
+
+    local grace_s = 0
+    if self.grace_until then
+        grace_s = time.to_number(self.grace_until - now)
+    end
+    logger.info(string.format(
+        "FlickTurn: SAMPLE t=%.3f rot=%d xyz=%d,%d,%d rp=%.1f,%.1f rest=%s d=%.1f,%.1f mag=%.1f vel=%.1f peak_vel=%.1f stable=%d state=%s rest_z=%.1f filt_rot=%.1f flat=%s grace=%.2f",
+        time.to_number(now), rot, ax, ay, az, roll, pitch, rest, dr, dp, mag,
+        vel, peak_vel, self.stable_count, self.excursion and "open" or "idle",
+        rest_z_angle, filtered_rotation, tostring(flat), grace_s))
+end
 
 -- One-time migration from the "tiltturn" plugin this one replaces: carry
 -- over live settings on devices that had it enabled under the old name.
@@ -113,7 +164,10 @@ function FlickTurn:init()
     end
     G_reader_settings:makeTrue("flickturn_cooldown_migrated")
     self.invert = G_reader_settings:isTrue("flickturn_invert_direction")
-    self.battery_saver = G_reader_settings:isTrue("flickturn_battery_saver")
+    self.diagnostic_logging = G_reader_settings:isTrue("flickturn_diagnostic_logging")
+    -- Preserve an explicit existing choice; default to battery saver on for
+    -- new installs and settings files that predate the option.
+    self.battery_saver = G_reader_settings:readSetting("flickturn_battery_saver", true)
 
     self.poll_task = function()
         self:_poll()
@@ -138,7 +192,7 @@ function FlickTurn:_wrapGyro()
     local plugin = self
     input.handleGyroEv = function(input_self, ev)
         if UIManager:getElapsedTimeSinceBoot() - plugin.last_turn_time < time.s(1.5) then
-            logger.dbg("FlickTurn: swallowing gyro event near a page turn")
+            plugin:_decision("FlickTurn: swallowing gyro event near a page turn")
             return
         end
         return plugin.orig_gyro_handler(input_self, ev)
@@ -168,7 +222,10 @@ function FlickTurn:_start()
     end
     UIManager:scheduleIn(self.poll_interval, self.poll_task)
     self.scheduled = true
-    logger.dbg("FlickTurn: polling", self.accel_path)
+    self:_decision(string.format(
+        "FlickTurn: polling path=%s battery_saver=%s trigger=%d cooldown=%.1f invert=%s diagnostic=%s",
+        self.accel_path, tostring(self.battery_saver), self.trigger_deg, self.cooldown_s,
+        tostring(self.invert), tostring(self.diagnostic_logging)))
 end
 
 function FlickTurn:_stop()
@@ -240,7 +297,7 @@ function FlickTurn:_poll()
     -- Rebuild velocity state and open a grace window that waives the flick
     -- velocity gate, so that gesture can still fire on its return.
     if self.last_poll_time and time.to_number(now - self.last_poll_time) > 1 then
-        logger.dbg("FlickTurn: standby gap, opening grace window")
+        self:_decision("FlickTurn: standby gap, opening grace window")
         self.prev_roll = nil
         self.vel_ring = {}
         self.stable_count = 0
@@ -251,6 +308,9 @@ function FlickTurn:_poll()
 
     -- Screen rotated: the reading frame changed, start over.
     if rot ~= self.last_rotation then
+        self:_decision(string.format(
+            "FlickTurn: ROTATION-RESET from=%d to=%d state=%s",
+            self.last_rotation, rot, self.excursion and "open" or "idle"))
         self:_resetState()
         self.last_rotation = rot
         return
@@ -295,6 +355,8 @@ function FlickTurn:_poll()
         self.stable_count = 0
     end
 
+    self:_diagnosticSample(now, rot, ax, ay, az, roll, pitch, vel)
+
     if not self.rest_roll then return end
 
     local dr = roll - self.rest_roll
@@ -315,30 +377,39 @@ function FlickTurn:_poll()
             or exc.peak >= self.guard_total_deg
             or time.to_number(now - exc.start) > self.return_window_s then
             -- Too far or too long out: a rotation or posture change.
-            logger.dbg(string.format("FlickTurn: ABANDON peak=%.0f dr=%.0f dp=%.0f elapsed=%.2f",
+            self:_decision(string.format("FlickTurn: ABANDON peak=%.0f dr=%.0f dp=%.0f elapsed=%.2f",
                 exc.peak, exc.peak_dr, exc.peak_dp, time.to_number(now - exc.start)))
             self.excursion = nil
         elseif mag <= exc.peak * 0.5 and mag <= self.trigger_deg * 0.7 then
             -- Came back: completed snap.
             self.excursion = nil
             if exc.flat and exc.filt_rot < self.flat_min_rot_deg then
-                logger.dbg(string.format("FlickTurn: SHOVE-VETO filt_rot=%.0f", exc.filt_rot))
+                local peak_ang = math.deg(math.atan2(exc.peak_dp, exc.peak_dr))
+                self:_decision(string.format(
+                    "FlickTurn: SHOVE-VETO peak=%.0f open_ang=%.0f peak_ang=%.0f dur=%.2f filt_rot=%.0f rest_z=%.0f",
+                    exc.peak, exc.open_ang, peak_ang,
+                    time.to_number(now - exc.start), exc.filt_rot, exc.rest_z_angle))
                 return
             end
-            -- Direction from the deviation vector at peak: the demonstrated
-            -- forward snap dives lower-left, the back snap swings right.
-            local ang = math.deg(math.atan2(exc.peak_dp, exc.peak_dr))
-            local direction = (ang > -70 and ang < 110) and -1 or 1
+            -- Preserve the peak-direction classifier calibrated for ordinary
+            -- reading. Flat/reclined gestures can arc across the boundary, so
+            -- the captured initial departure is the reliable direction there.
+            local peak_ang = math.deg(math.atan2(exc.peak_dp, exc.peak_dr))
+            local direction_ang = exc.flat and exc.open_ang or peak_ang
+            local direction_source = exc.flat and "open" or "peak"
+            local direction = (direction_ang > -70 and direction_ang < 110) and -1 or 1
             if self.invert then direction = -direction end
             local since_last = time.to_number(now - self.last_turn_time)
             if since_last >= self.cooldown_s then
-                logger.dbg(string.format("FlickTurn: FIRE dir=%d peak=%.0f ang=%.0f dur=%.2f filt_rot=%.0f flat=%s",
-                    direction, exc.peak, ang, time.to_number(now - exc.start),
-                    exc.filt_rot, tostring(exc.flat)))
+                self:_decision(string.format("FlickTurn: FIRE dir=%d direction_ang=%.0f source=%s peak=%.0f open_ang=%.0f peak_ang=%.0f dur=%.2f filt_rot=%.0f flat=%s rest_z=%.0f",
+                    direction, direction_ang, direction_source, exc.peak,
+                    exc.open_ang, peak_ang,
+                    time.to_number(now - exc.start), exc.filt_rot,
+                    tostring(exc.flat), exc.rest_z_angle))
                 self:_turn(direction)
                 self.last_turn_time = now
             else
-                logger.dbg(string.format("FlickTurn: COOLDOWN-BLOCK since=%.2f need=%.2f",
+                self:_decision(string.format("FlickTurn: COOLDOWN-BLOCK since=%.2f need=%.2f",
                     since_last, self.cooldown_s))
             end
         end
@@ -360,24 +431,36 @@ function FlickTurn:_poll()
     if peak_vel < self.flick_dps and not in_grace then return end
 
     local flat = false
+    local rest_z_angle = -1
     if self.rest_vec then
-        local za = vecAngle(self.rest_vec[1], self.rest_vec[2], self.rest_vec[3], 0, 0, 1)
-        flat = za < self.flat_thresh_deg or za > 180 - self.flat_thresh_deg
+        rest_z_angle = vecAngle(
+            self.rest_vec[1], self.rest_vec[2], self.rest_vec[3], 0, 0, 1)
+        flat = rest_z_angle < self.flat_thresh_deg
+            or rest_z_angle > 180 - self.flat_thresh_deg
     end
-    logger.dbg(string.format("FlickTurn: OPEN dr=%.0f dp=%.0f vel=%.0f", dr, dp, peak_vel))
+    local open_ang = math.deg(math.atan2(dp, dr))
+    self:_decision(string.format(
+        "FlickTurn: OPEN dr=%.0f dp=%.0f mag=%.0f ang=%.0f vel=%.0f rest_z=%.0f flat=%s grace=%s",
+        dr, dp, mag, open_ang, peak_vel, rest_z_angle, tostring(flat), tostring(in_grace)))
     self.excursion = {
         start = now,
+        open_ang = open_ang,
         peak = mag,
         peak_dr = dr,
         peak_dp = dp,
         filt_rot = 0,
         flat = flat,
+        rest_z_angle = rest_z_angle,
     }
 end
 
 function FlickTurn:_turn(direction)
     local top_wg = UIManager:getTopmostVisibleWidget() or {}
-    if top_wg.name ~= "ReaderUI" then return end
+    if top_wg.name ~= "ReaderUI" then
+        self:_decision(string.format(
+            "FlickTurn: TURN-SKIP direction=%d top=%s", direction, tostring(top_wg.name)))
+        return
+    end
     self.ui:handleEvent(Event:new("GotoViewRel", direction))
     -- Count as activity for the autosuspend timer, so a long flick-only
     -- reading session doesn't get put to sleep mid-book.
@@ -506,6 +589,19 @@ function FlickTurn:addToMainMenu(menu_items)
                         UIManager:preventStandby()
                         self.standby_prevented = true
                     end
+                end,
+            },
+            {
+                text = _("Diagnostic logging"),
+                help_text = _("Write detailed FlickTurn accelerometer samples and detector decisions to crash.log. Useful for short troubleshooting captures; leaving it enabled grows the log quickly and uses additional battery."),
+                checked_func = function() return self.diagnostic_logging end,
+                enabled_func = function() return self:_supported() end,
+                callback = function()
+                    self.diagnostic_logging = not self.diagnostic_logging
+                    G_reader_settings:saveSetting(
+                        "flickturn_diagnostic_logging", self.diagnostic_logging)
+                    logger.info("FlickTurn: diagnostic logging "
+                        .. (self.diagnostic_logging and "enabled" or "disabled"))
                 end,
             },
             {

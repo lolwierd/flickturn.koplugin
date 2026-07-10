@@ -18,8 +18,11 @@ rotation implies so the same physical gesture works in portrait or
 landscape. A small state machine watches that plane for an *excursion*: the
 orientation has to leave the resting posture fast (a real flick velocity, not
 a slow tilt), swing past a trigger angle, and then come back — all inside a
-short window. The direction of the deviation vector at its peak, not at
-detection time, decides forward vs. back.
+short window. The deviation vector at the peak decides direction during normal
+reading. When the resting posture is flat, the direction is latched when the
+gesture first crosses the trigger angle; captured reclined gestures can arc
+across the direction boundary later even though their initial intent is clear.
+The detector continues tracking the peak for magnitude and safety checks.
 
 The important design choice is **fire-on-return**, not fire-on-threshold.
 Screen auto-rotations and posture changes (propping the reader up, rolling
